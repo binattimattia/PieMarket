@@ -29,18 +29,16 @@ Piattaforma didattica web per la compravendita regionale esclusiva per il **Piem
 
 ## 2. Installazione e Avvio
 
-1. Installazione dipendenze:
+1. Inizializza il progetto Node.js:
    ```bash
-   npm install
+   npm init -y
    ```
-
-2. Avvio dell'applicazione:
+2. Installa le 3 librerie richieste:
    ```bash
-   npm start
+   npm install express multer ws
+   ```
+3. Avvia il server:
+   ```bash
+   node server.js
    ```
    Raggiungibile all'indirizzo: `http://localhost:3000`.
-
-3. Esecuzione dei test automatici:
-   ```bash
-   npm test
-   ```
