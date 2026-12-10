@@ -1,11 +1,27 @@
+// ============================================================================
+// PIEMARKET — Client JavaScript Unificato (Aste in Tempo Reale)
+//
+// PERCHÉ QUESTO FILE STA NEL BROWSER (FRONTEND)?
+// Questo codice viene scaricato ed eseguito dal browser di ciascun utente.
+// Qui gestiamo:
+//   1. La sessione locale dell'utente tramite localStorage (senza cookie).
+//   2. Le chiamate HTTP verso server.js usando fetch() con l'header 'x-user-id'.
+//   3. La connessione WebSocket per ricevere in diretta nuove aste, rilanci e scadenze.
+//   4. L'aggiornamento dinamico della pagina (DOM), il timer al secondo e i click.
+//
+// Tutto il file è racchiuso in una IIFE (funzione anonima auto-eseguita):
+// (function () { ... })() per isolare le variabili dal resto della pagina.
+// ============================================================================
+
 (function () {
-    // Chiave usata per memorizzare la sessione utente nel localStorage del browser
+    // Chiave sotto la quale salviamo l'oggetto dell'utente loggato nel localStorage del browser
     const CHIAVE_MEMORIA_LOCALE = 'piemarket_user';
 
     // --- 1. GESTIONE STATO UTENTE E CHIAMATE HTTP ---
 
     /**
-     * Recupera l'oggetto dell'utente attualmente autenticato dal localStorage.
+     * Legge i dati dell'utente attualmente loggato dal localStorage.
+     * JSON.parse riconverte la stringa salvata in un oggetto JavaScript.
      */
     function ottieniUtenteCorrente() {
         try {
@@ -16,22 +32,24 @@
     }
 
     /**
-     * Salva l'oggetto utente nel localStorage per persistere la sessione.
+     * Salva l'utente nel localStorage dopo il login o la registrazione.
+     * I dati restano memorizzati anche se l'utente aggiorna o chiude la scheda.
      */
     function salvaUtenteCorrente(utente) {
         localStorage.setItem(CHIAVE_MEMORIA_LOCALE, JSON.stringify(utente));
     }
 
     /**
-     * Rimuove i dati dell'utente dal localStorage (logout).
+     * Cancella i dati dell'utente dal localStorage (usato al Logout).
      */
     function rimuoviUtenteCorrente() {
         localStorage.removeItem(CHIAVE_MEMORIA_LOCALE);
     }
 
     /**
-     * Helper per eseguire richieste fetch aggiungendo l'header personalizzato 'x-user-id'.
-     * Questo sostituisce l'uso di cookie o token complessi per scopi didattici.
+     * Funzione wrapper attorno a fetch() per le chiamate alle API protette.
+     * Prende automaticamente l'ID dell'utente loggato e lo inserisce nell'header HTTP 'x-user-id',
+     * così il middleware 'richiediAutenticazione' in server.js può riconoscerci.
      */
     function richiestaAutenticata(url, opzioni = {}) {
         const utente = ottieniUtenteCorrente();
@@ -43,7 +61,9 @@
     }
 
     /**
-     * Calcola il tempo rimanente confrontando la data di scadenza con l'ora attuale.
+     * Calcola quanto tempo manca alla scadenza dell'asta confrontando
+     * la data di fine (dataScadenzaIso) con l'orologio attuale (Date.now()).
+     * Restituisce anche la classe CSS Bootstrap del badge in base all'urgenza.
      */
     function calcolaTempoRimanente(dataScadenzaIso) {
         const differenzaMs = new Date(dataScadenzaIso).getTime() - Date.now();
@@ -51,10 +71,12 @@
             return { terminata: true, testo: 'Asta terminata', classeColore: 'bg-secondary' };
         }
 
+        // Converte i millisecondi in secondi totali, poi in minuti e secondi
         const secondiTotali = Math.floor(differenzaMs / 1000);
         const minuti = Math.floor(secondiTotali / 60);
         const secondi = secondiTotali % 60;
 
+        // Se manca più di 1 ora mostra "Xh Ym", altrimenti mostra "mm:ss" con zero iniziale (padStart)
         let testoFormattato = '';
         if (minuti > 59) {
             const ore = Math.floor(minuti / 60);
@@ -63,7 +85,7 @@
             testoFormattato = `${String(minuti).padStart(2, '0')}:${String(secondi).padStart(2, '0')}`;
         }
 
-        // Colori del badge in base all'urgenza: Rosso (<1 min), Giallo (<5 min), Blu (>5 min)
+        // Colore dinamico: rosso sotto 1 minuto, giallo sotto 5 minuti, blu oltre 5 minuti
         const classeColore = secondiTotali < 60
             ? 'bg-danger'
             : (secondiTotali < 300 ? 'bg-warning text-dark' : 'bg-primary');
@@ -76,21 +98,23 @@
     }
 
     // --- 2. COMUNICAZIONE IN TEMPO REALE TRAMITE WEBSOCKET ---
+    // Dizionario che associa ogni nome evento (es. 'BID_PLACED') a una lista di funzioni da eseguire
     const gestoriEventiWebSocket = {};
 
     /**
-     * Inizializza la connessione WebSocket con il server Node.js.
-     * Si riconnette automaticamente ogni 3 secondi se la connessione viene interrotta.
+     * Apre la connessione WebSocket persistente verso il server (/ws).
+     * Se la connessione si chiude (es. riavvio del server), riprova automaticamente dopo 3 secondi.
      */
     function inizializzaWebSocket() {
         const utente = ottieniUtenteCorrente();
-        if (!utente) return;
+        if (!utente) return; // Non apre WebSocket se l'utente è su /login o /register
 
+        // Usa 'wss:' su siti HTTPS, altrimenti 'ws:' su HTTP locale
         const protocollo = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const urlWs = `${protocollo}//${location.host}/ws?userId=${utente.id}`;
         const ws = new WebSocket(urlWs);
 
-        // Quando il server invia un messaggio, decodifica il JSON e notifica le funzioni registrate
+        // Quando il server invia un messaggio (broadcast), lo decodifica e avvisa i listener interessati
         ws.onmessage = (evento) => {
             try {
                 const { type: tipo, data: dati } = JSON.parse(evento.data);
@@ -99,12 +123,12 @@
             } catch (_) {}
         };
 
-        // Riconnessione automatica in caso di disconnessione
+        // Riconnessione automatica dopo 3000 ms in caso di disconnessione
         ws.onclose = () => setTimeout(inizializzaWebSocket, 3000);
     }
 
     /**
-     * Registra una funzione di callback da eseguire quando arriva uno specifico evento WebSocket.
+     * Registra una funzione (callback) da eseguire quando arriva un determinato evento WebSocket.
      */
     function registraEventoWebSocket(tipo, callback) {
         if (!gestoriEventiWebSocket[tipo]) gestoriEventiWebSocket[tipo] = [];
@@ -117,25 +141,25 @@
         const rottaAttuale = location.pathname;
         const ePaginaAutenticazione = ['/login', '/register'].includes(rottaAttuale);
 
-        // Se non autenticato e cerca di accedere a una pagina protetta -> reindirizza al login
+        // Protezione pagine private: se non sei loggato, vai a /login
         if (!utente && !ePaginaAutenticazione) {
             location.href = '/login';
             return;
         }
 
-        // Se già autenticato e visita login o register -> reindirizza alla home
+        // Se sei già loggato e visiti /login o /register, vai direttamente alla Home
         if (utente && ePaginaAutenticazione) {
             location.href = '/';
             return;
         }
 
-        // Mostra il nome dell'utente loggato nella barra di navigazione
+        // Mostra lo username dell'utente loggato nella barra in alto
         const spanNomeUtente = document.getElementById('nav-username-display');
         if (utente && spanNomeUtente) {
             spanNomeUtente.textContent = utente.username;
         }
 
-        // Gestione del pulsante di logout
+        // Gestisce il click sul bottone "Logout"
         const bottoneLogout = document.getElementById('btn-logout');
         if (bottoneLogout) {
             bottoneLogout.onclick = (e) => {
@@ -149,13 +173,14 @@
     // --- 4. LOGICA DELLA PAGINA DI LOGIN (/login) ---
     function inizializzaPaginaLogin() {
         const moduloLogin = document.getElementById('form-login');
-        if (!moduloLogin) return;
+        if (!moduloLogin) return; // Esce subito se non siamo sulla pagina di login
 
         moduloLogin.onsubmit = async (evento) => {
-            evento.preventDefault();
+            evento.preventDefault(); // Impedisce il ricaricamento automatico della pagina HTML
             const contenitoreAvvisi = document.getElementById('alert-container');
 
             try {
+                // Invia email e password in formato JSON a POST /api/login
                 const risposta = await fetch('/api/login', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -167,6 +192,7 @@
 
                 const dati = await risposta.json();
                 if (risposta.ok) {
+                    // Login riuscito: salva utente nel localStorage e entra nella Home
                     salvaUtenteCorrente(dati.user);
                     location.href = '/';
                 } else {
@@ -181,25 +207,27 @@
     // --- 5. LOGICA DELLA PAGINA DI REGISTRAZIONE (/register) ---
     function inizializzaPaginaRegistrazione() {
         const moduloRegistrazione = document.getElementById('form-register');
-        if (!moduloRegistrazione) return;
+        if (!moduloRegistrazione) return; // Esce subito se non siamo sulla pagina di registrazione
 
         moduloRegistrazione.onsubmit = async (evento) => {
             evento.preventDefault();
             const contenitoreAvvisi = document.getElementById('alert-container');
 
-            // Controllo lato client: corrispondenza password
+            // Controllo rapido lato browser: le due password devono coincidere
             if (moduloRegistrazione.password.value !== moduloRegistrazione.confirmPassword.value) {
                 contenitoreAvvisi.innerHTML = '<div class="alert alert-danger py-2 small">Le password non coincidono.</div>';
                 return;
             }
 
-            // Controllo lato client: vincolo Piemonte
+            // Controllo rapido lato browser: blocco immediato se la regione non è Piemonte
+            // (Lo stesso controllo viene comunque ripetuto in modo sicuro anche in server.js)
             if (moduloRegistrazione.region.value !== 'Piemonte') {
                 contenitoreAvvisi.innerHTML = '<div class="alert alert-warning py-2 small">Piemarket è riservato ai residenti in Piemonte.</div>';
                 return;
             }
 
             try {
+                // Invia i 5 campi del form a POST /api/register
                 const risposta = await fetch('/api/register', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -228,11 +256,12 @@
     // --- 6. LOGICA DELLA PAGINA HOME: ASTE DAL VIVO (/) ---
     function inizializzaPaginaHome() {
         const grigliaAste = document.getElementById('announcements-grid');
-        if (!grigliaAste) return;
+        if (!grigliaAste) return; // Esce subito se non siamo sulla Home
 
-        let elencoAste = [];
-        let astaDettaglioCorrente = null;
+        let elencoAste = [];              // Array in memoria con tutte le aste caricate
+        let astaDettaglioCorrente = null; // Memorizza l'asta aperta nel modale "Storico rilanci"
 
+        // Riferimenti agli elementi HTML e ai due modali Bootstrap
         const messaggioVuoto = document.getElementById('empty-state');
         const elementoModaleDettaglio = document.getElementById('modalDetail');
         const modaleDettaglio = elementoModaleDettaglio ? new bootstrap.Modal(elementoModaleDettaglio) : null;
@@ -240,7 +269,8 @@
         const modalePubblica = elementoModalePubblica ? new bootstrap.Modal(elementoModalePubblica) : null;
 
         /**
-         * Richiede al server l'elenco aggiornato delle aste e ridisegna la pagina.
+         * Scarica dal server l'elenco di tutte le aste (GET /api/announcements)
+         * e aggiorna la griglia HTML.
          */
         async function caricaAste() {
             try {
@@ -254,7 +284,8 @@
         }
 
         /**
-         * Invia una nuova offerta (rilancio) per una determinata asta.
+         * Invia una richiesta POST al server per fare un rilancio su un'asta.
+         * Usata sia dai bottoni rapidi (+1 €, +5 €) sia dal campo di offerta libera.
          */
         async function inviaOfferta(idAsta, importo) {
             try {
@@ -266,6 +297,7 @@
 
                 const dati = await risposta.json();
                 if (risposta.ok) {
+                    // Aggiorna subito la grafica anche prima dell'arrivo del messaggio WebSocket
                     aggiornaAstaInMemoria(dati.announcement);
                 } else {
                     alert(dati.error || 'Errore durante l\'offerta.');
@@ -276,7 +308,8 @@
         }
 
         /**
-         * Aggiorna un'asta sia nell'array locale che nel modale se aperto.
+         * Sostituisce l'asta aggiornata nell'array locale 'elencoAste',
+         * ridisegna le card della Home e aggiorna il modale dettaglio se è aperto.
          */
         function aggiornaAstaInMemoria(astaAggiornata) {
             const indice = elencoAste.findIndex(a => a.id === astaAggiornata.id);
@@ -290,10 +323,11 @@
         }
 
         /**
-         * Genera dinamicamente le card HTML per ciascuna asta presente in elencoAste.
+         * Costruisce e inserisce nell'HTML le card Bootstrap per ogni asta in 'elencoAste'.
          */
         function aggiornaGraficaAste() {
             grigliaAste.innerHTML = '';
+            // Mostra il messaggio "Nessuna asta presente" se l'array è vuoto
             if (messaggioVuoto) {
                 messaggioVuoto.classList.toggle('d-none', elencoAste.length > 0);
             }
@@ -312,6 +346,7 @@
                     <div class="card h-100 shadow-sm border-0 ${eConclusa ? 'opacity-75' : ''}">
                         <div class="announcement-img-container position-relative">
                             <img src="${asta.image}" alt="${asta.title}" class="announcement-img" loading="lazy">
+                            <!-- Badge timer: l'attributo data-expires permette al setInterval di aggiornarlo ogni secondo -->
                             <span class="badge ${infoTempo.classeColore} position-absolute top-0 start-0 m-2 px-3 py-2 fs-6 shadow-sm auction-timer-badge" data-expires="${asta.expiresAt}">
                                 ${infoTempo.testo}
                             </span>
@@ -336,15 +371,17 @@
                             </div>
                             <div class="mt-2">
                                 ${eConclusa ? `
+                                    <!-- Caso 1: Asta scaduta/conclusa -->
                                     <div class="alert alert-secondary py-2 mb-0 text-center small fw-semibold">
                                         Asta conclusa! ${asta.highestBidderUsername ? `Vinta da <strong>${asta.highestBidderUsername}</strong> a ${asta.currentBid} €` : 'Nessun acquirente'}
                                     </div>
                                 ` : eProprietario ? `
+                                    <!-- Caso 2: L'utente loggato è il venditore -->
                                     <div class="alert alert-info py-2 mb-0 text-center small">
                                         Questa è la tua asta. Non puoi rilanciare.
                                     </div>
                                 ` : `
-                                    <!-- Bottoni Rilancio Rapido (+1€ e +5€) -->
+                                    <!-- Caso 3: Asta attiva e utente acquirente -> mostra +1 €, +5 € e offerta libera -->
                                     <div class="d-flex gap-2 mb-2">
                                         <button class="btn btn-outline-success btn-sm flex-fill fw-bold" onclick="PiemarketApp.bid('${asta.id}', ${asta.currentBid + 1})">
                                             +1 € (${asta.currentBid + 1} €)
@@ -353,7 +390,6 @@
                                             +5 € (${asta.currentBid + 5} €)
                                         </button>
                                     </div>
-                                    <!-- Offerta libera personalizzata -->
                                     <div class="input-group input-group-sm mb-1">
                                         <span class="input-group-text">€</span>
                                         <input type="number" class="form-control" id="custom-bid-${asta.id}" placeholder="Offerta libera" min="${asta.currentBid + 1}">
@@ -374,7 +410,8 @@
         }
 
         /**
-         * Rende visibili le informazioni complete e la cronologia puntate nel modale.
+         * Riempie il modale di dettaglio (#modalDetail) con i dati dell'asta selezionata
+         * e la cronologia di tutti i rilanci in ordine dal più recente al più vecchio.
          */
         function aggiornaModaleDettaglio() {
             const asta = astaDettaglioCorrente;
@@ -396,7 +433,7 @@
             elementoTimer.textContent = infoTempo.testo;
             elementoTimer.className = `fs-4 fw-bold ${infoTempo.terminata ? 'text-secondary' : 'text-danger'}`;
 
-            // Rendering lista rilanci precedenti
+            // Costruisce la lista dei rilanci invertita ([...asta.bids].reverse() per non modificare l'originale)
             const listaPuntate = document.getElementById('detail-bids-list');
             listaPuntate.innerHTML = (!asta.bids || asta.bids.length === 0)
                 ? '<div class="text-muted text-center py-2">Nessun rilancio effettuato. Sii il primo!</div>'
@@ -408,7 +445,7 @@
                     </div>
                 `).join('');
 
-            // Azioni rapide disponibili nel modale
+            // Inserisce i bottoni di rilancio rapido (+1 € / +5 €) anche dentro il modale
             const contenitoreAzioni = document.getElementById('detail-bid-actions');
             if (eConclusa) {
                 contenitoreAzioni.innerHTML = `<div class="alert alert-secondary text-center mb-0">Asta conclusa! Vincitore: <strong>${asta.highestBidderUsername || 'Nessuno'}</strong> a <strong>${asta.currentBid} €</strong></div>`;
@@ -424,15 +461,16 @@
             }
         }
 
-        // Pubblicazione nuova asta tramite il form del modale
+        // Gestione del form "Crea Nuova Asta" (#form-publish)
         if (elementoModalePubblica) {
             const moduloPubblica = document.getElementById('form-publish');
             moduloPubblica.onsubmit = async (evento) => {
                 evento.preventDefault();
                 const bottoneInvio = document.getElementById('btn-submit-publish');
-                bottoneInvio.disabled = true;
+                bottoneInvio.disabled = true; // Evita doppi click durante il caricamento dell'immagine
 
                 try {
+                    // Usiamo FormData perché il form contiene un file immagine (multipart/form-data)
                     const datiForm = new FormData(moduloPubblica);
                     const risposta = await richiestaAutenticata('/api/announcements', {
                         method: 'POST',
@@ -445,6 +483,7 @@
                     if (risposta.ok) {
                         moduloPubblica.reset();
                         modalePubblica.hide();
+                        // Nota: la card appare automaticamente grazie all'evento WebSocket 'NEW_ANNOUNCEMENT'
                     } else {
                         alert(dati.error || 'Errore creazione asta.');
                     }
@@ -455,7 +494,7 @@
             };
         }
 
-        // Timer periodico nel browser: aggiorna ogni secondo i testi del countdown
+        // Timer lato browser: ogni 1000 ms (1 secondo) aggiorna il testo e il colore di tutti i countdown
         setInterval(() => {
             document.querySelectorAll('.auction-timer-badge').forEach(badge => {
                 const info = calcolaTempoRimanente(badge.getAttribute('data-expires'));
@@ -463,6 +502,7 @@
                 badge.className = `badge ${info.classeColore} position-absolute top-0 start-0 m-2 px-3 py-2 fs-6 shadow-sm auction-timer-badge`;
             });
 
+            // Aggiorna anche il timer nel modale dettaglio se è attualmente aperto
             if (astaDettaglioCorrente) {
                 const elementoTimerDettaglio = document.getElementById('detail-timer');
                 if (elementoTimerDettaglio) {
@@ -471,10 +511,10 @@
             }
         }, 1000);
 
-        // Esposizione funzioni globali nell'oggetto PiemarketApp per gli handler onclick
+        // Espone le funzioni su window.PiemarketApp affinché gli attributi onclick="..." nell'HTML possano chiamarle
         window.PiemarketApp = {
             inviaOfferta,
-            bid: inviaOfferta, // Alias compatibilità
+            bid: inviaOfferta,
             inviaOffertaPersonalizzata: (id, offertaCorrente) => {
                 const campoInput = document.getElementById(`custom-bid-${id}`);
                 const valoreOfferta = parseFloat(campoInput?.value);
@@ -495,9 +535,9 @@
             openDetail: (id) => window.PiemarketApp.apriDettaglioAsta(id)
         };
 
-        // Gestione degli eventi WebSocket in tempo reale
+        // Iscrizione ai 4 eventi WebSocket in tempo reale per tenere sincronizzata la Home
         registraEventoWebSocket('NEW_ANNOUNCEMENT', (nuovaAsta) => {
-            elencoAste.unshift(nuovaAsta);
+            elencoAste.unshift(nuovaAsta); // Inserisce la nuova asta all'inizio della lista
             aggiornaGraficaAste();
         });
 
@@ -514,21 +554,24 @@
         });
 
         registraEventoWebSocket('ANNOUNCEMENT_REMOVED', ({ id }) => {
-            elencoAste = elencoAste.filter(a => a.id !== id);
+            elencoAste = elencoAste.filter(a => a.id !== id); // Rimuove l'asta cancellata
             aggiornaGraficaAste();
         });
 
-        // Caricamento iniziale delle aste
+        // Primo caricamento delle aste appena si apre la pagina Home
         caricaAste();
     }
 
     // --- 7. LOGICA DELLA PAGINA "LE MIE ASTE" (/my-announcements) ---
     function inizializzaPaginaMieAste() {
         const contenitoreMieAste = document.getElementById('my-announcements-container');
-        if (!contenitoreMieAste) return;
+        if (!contenitoreMieAste) return; // Esce subito se non siamo su /my-announcements
 
         const messaggioVuoto = document.getElementById('my-empty-state');
 
+        /**
+         * Scarica dal server solo le aste create dall'utente loggato (GET /api/announcements/my).
+         */
         async function caricaMieAste() {
             try {
                 const risposta = await richiestaAutenticata('/api/announcements/my');
@@ -539,6 +582,10 @@
             } catch (_) {}
         }
 
+        /**
+         * Disegna le card delle proprie aste.
+         * Mostra il bottone "Annulla Asta" solo se l'asta è ancora attiva e non ha ricevuto offerte.
+         */
         function renderizzaMieAste(lista) {
             contenitoreMieAste.innerHTML = '';
             if (messaggioVuoto) {
@@ -580,7 +627,7 @@
             });
         }
 
-        // Funzione per eliminare/annullare una propria asta
+        // Espone la funzione per annullare una propria asta tramite DELETE /api/announcements/:id
         window.PiemarketApp = window.PiemarketApp || {};
         window.PiemarketApp.eliminaAsta = async (id) => {
             if (!confirm('Sei sicuro di voler annullare questa asta?')) return;
@@ -589,14 +636,16 @@
         };
         window.PiemarketApp.deleteAuction = (id) => window.PiemarketApp.eliminaAsta(id);
 
-        // Aggiorna la vista quando arrivano eventi WebSocket pertinenti
+        // Aggiorna la pagina automaticamente se arriva un'offerta o scade una delle proprie aste
         registraEventoWebSocket('BID_PLACED', caricaMieAste);
         registraEventoWebSocket('AUCTION_ENDED', caricaMieAste);
 
         caricaMieAste();
     }
 
-    // --- 8. AVVIO GENERALE AL CARICAMENTO DELLA PAGINA ---
+    // --- 8. PUNTO DI AVVIO AL CARICAMENTO COMPLETO DELL'HTML ---
+    // DOMContentLoaded garantisce che tutti gli elementi HTML esistano prima di cercarli con getElementById.
+    // Ogni funzione inizializzaPagina* controlla se la propria pagina è attiva e altrimenti esce subito.
     document.addEventListener('DOMContentLoaded', () => {
         gestisciNavigazione();
         inizializzaWebSocket();
